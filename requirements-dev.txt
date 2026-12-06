@@ -1,0 +1,2 @@
+# Development and testing dependencies (install alongside requirements.txt)
+pytest==9.2.0

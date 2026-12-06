@@ -1,0 +1,5 @@
+streamlit==1.67.0
+pymupdf==1.28.2
+python-dotenv==1.2.4
+google-genai==3.6.1
+pydantic==2.14.4
