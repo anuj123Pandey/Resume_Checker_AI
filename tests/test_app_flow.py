@@ -292,16 +292,16 @@ def test_app_navigation_pages_and_optional_role_metadata(
     st_about.error.assert_not_called()
 
 
-def test_app_match_score_labels_and_ats_compatibility_not_evaluated(
+def test_app_match_score_labels_and_ats_compatibility_rendered(
     make_pdf_bytes, sample_analysis_payload
 ) -> None:
-    """Verify match score descriptive labels, 156px ring, and 'Not evaluated' ATS card."""
+    """Verify match score descriptive labels, 156px ring, and real ATS Compatibility card."""
     assert app._get_match_label(85.0) == ("Strong Match", "rc-pill-green")
     assert app._get_match_label(55.0) == ("Moderate Match", "rc-pill-blue")
     assert app._get_match_label(20.0) == ("Needs Improvement", "rc-pill-orange")
     assert 'width="156" height="156"' in app._render_score_ring_svg(75.0)
 
-    pdf_bytes = make_pdf_bytes(["Jane Doe\nPython FastAPI SQL Engineer"])
+    pdf_bytes = make_pdf_bytes(["Jane Doe\njane@example.com\n+1 555 234 5678\nEXPERIENCE\n- Python FastAPI SQL Engineer"])
     uploaded_file = SimpleNamespace(
         name="resume.pdf",
         size=len(pdf_bytes),
@@ -321,7 +321,11 @@ def test_app_match_score_labels_and_ats_compatibility_not_evaluated(
     combined = "\n".join(html_blocks)
     assert "Strong Match" in combined
     assert "ATS Compatibility" in combined
-    assert "Not evaluated" in combined
+    assert "Not evaluated" not in combined
+    assert "Independent of Job Match Score" in combined
+    assert "ATS Compatibility &amp; Formatting Analysis" in combined or "ATS Compatibility & Formatting Analysis" in "".join(
+        str(c.args[0]) for c in st_mock.subheader.call_args_list if c.args
+    )
     assert "ats-card-orange" in combined
 
 
@@ -753,3 +757,106 @@ def test_app_handles_poorly_formatted_or_corrupted_pdf() -> None:
     mock_ai.assert_not_called()
     st_mock.error.assert_called_once()
     assert "PDF Extraction Error" in st_mock.error.call_args.args[0]
+
+
+def test_dashboard_responsive_grid_and_overflow_css() -> None:
+    """Dashboard cards must use responsive CSS Grid, border-box sizing, and overflow protection."""
+    css = app._build_theme_css("light")
+    for expected_rule in (
+        ".ats-kpi-shell",
+        ".ats-kpi-grid",
+        "grid-template-columns: minmax(360px, 1.65fr) repeat(3, minmax(185px, 1fr));",
+        ".ats-dim-grid",
+        "repeat(auto-fit, minmax(min(100%, 260px), 1fr))",
+        "box-sizing: border-box;",
+        "min-width: 0;",
+        "overflow-wrap: break-word;",
+        "@container kpi-shell (max-width: 1040px)",
+        "@media (max-width: 1024px)",
+        "@media (max-width: 768px)",
+    ):
+        assert expected_rule in css, f"Missing CSS rule: {expected_rule}"
+
+
+def test_app_high_ats_score_independent_of_low_job_match_score(
+    make_pdf_bytes, sample_analysis_payload
+) -> None:
+    """Well-formatted resume gets high ATS Compatibility even when Job Match Score is low."""
+    clean_backend_resume = (
+        "Jane Doe\n"
+        "jane.doe@example.com | +1 415 555 0192 | https://linkedin.com/in/janedoe\n\n"
+        "SUMMARY\n"
+        "Backend engineer experienced in Python microservices, databases, and automation.\n\n"
+        "EXPERIENCE\n"
+        "Backend Engineer | Acme Cloud | 2022 - Present\n"
+        "- Built FastAPI services serving 50M requests/day in production.\n"
+        "- Optimized PostgreSQL schemas and Redis caching layers.\n"
+        "- Automated CI/CD tests and container deployments.\n\n"
+        "PROJECTS\n"
+        "API Gateway Monitor\n"
+        "- Implemented latency histograms and alerting scripts.\n\n"
+        "TECHNICAL SKILLS\n"
+        "Python, FastAPI, PostgreSQL, Redis, Docker, Git\n\n"
+        "EDUCATION\n"
+        "B.S. Computer Science, 2021\n"
+    )
+    pdf_bytes = make_pdf_bytes([clean_backend_resume])
+    uploaded_file = SimpleNamespace(
+        name="clean_backend.pdf",
+        size=len(pdf_bytes),
+        getvalue=lambda: pdf_bytes,
+    )
+    low_match_payload = {
+        **sample_analysis_payload,
+        "technical_skills_score": 5,
+        "experience_score": 10,
+        "projects_score": 10,
+        "education_score": 50,
+        "keywords_score": 5,
+        "matched_skills": [],
+        "missing_skills": ["Figma", "Adobe XD", "UI Wireframing", "Prototyping"],
+        "summary": "Backend engineering resume does not align with Graphic & UI Design JD.",
+    }
+    low_analysis = job_matcher.GeminiAnalysisResult.model_validate(low_match_payload)
+    shared_state: dict = {}
+    st_mock = _build_mock_streamlit(
+        uploaded_file=uploaded_file,
+        job_description="Lead UI/UX Designer requiring Figma, Adobe XD, prototyping, user research.",
+        session_state=shared_state,
+    )
+
+    with patch.object(app, "st", st_mock), \
+         patch.object(app, "analyze_resume_with_gemini", return_value=low_analysis):
+        app.main()
+
+    stored = shared_state[app._ANALYSIS_STATE_KEY]
+    assert stored["ai_analysis"].match_score < 25.0
+    assert stored["ats_result"].ats_score >= 90.0
+    assert stored["ats_result"].status_label == "ATS Friendly"
+
+
+def test_app_handles_ats_evaluation_failure_gracefully(
+    make_pdf_bytes, sample_analysis_payload
+) -> None:
+    """If ATS evaluation raises an error, UI degrades gracefully without fabricating an ATS score."""
+    pdf_bytes = make_pdf_bytes(["Jane Doe\nPython FastAPI SQL Engineer"])
+    uploaded_file = SimpleNamespace(
+        name="resume.pdf",
+        size=len(pdf_bytes),
+        getvalue=lambda: pdf_bytes,
+    )
+    analysis = job_matcher.GeminiAnalysisResult.model_validate(sample_analysis_payload)
+    st_mock = _build_mock_streamlit(
+        uploaded_file=uploaded_file,
+        job_description="Looking for Python FastAPI Docker engineer.",
+    )
+
+    with patch.object(app, "st", st_mock), \
+         patch.object(app, "evaluate_resume_ats", side_effect=app.ATSEvaluationError("Layout parser error")), \
+         patch.object(app, "analyze_resume_with_gemini", return_value=analysis):
+        app.main()
+
+    combined = "\n".join(str(c.args[0]) for c in st_mock.markdown.call_args_list if c.args)
+    assert "Layout parser error" in combined
+    assert "84.8%" in combined  # Job match analysis still succeeded
+    st_mock.warning.assert_called_once()

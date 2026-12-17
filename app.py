@@ -15,6 +15,7 @@ import job_matcher
 if not hasattr(job_matcher, "GeminiRateLimitError"):
     importlib.reload(job_matcher)
 
+from ats_evaluator import ATSEvaluationError, ATSEvaluationResult, evaluate_resume_ats
 from job_matcher import (
     DEFAULT_SCORING_WEIGHTS,
     GEMINI_FALLBACK_MODEL,
@@ -717,16 +718,45 @@ div[data-testid="stVerticalBlockBorderWrapper"] {{
     color: var(--ats-text) !important;
 }}
 
-/* Top 4 Analytics Cards (distinct colors for Match Score, ATS, Missing, AI Insights) */
+/* Top 4 Analytics Cards - Responsive CSS Grid with container-aware breakpoints */
+.ats-kpi-shell {{
+    container-type: inline-size;
+    container-name: kpi-shell;
+    width: 100%;
+    box-sizing: border-box;
+    margin-bottom: 0.85rem;
+}}
+.ats-kpi-grid {{
+    display: grid;
+    grid-template-columns: minmax(360px, 1.65fr) repeat(3, minmax(185px, 1fr));
+    gap: 0.9rem;
+    width: 100%;
+    box-sizing: border-box;
+    align-items: stretch;
+}}
+.ats-kpi-grid *,
+.ats-dim-grid *,
+.ats-section-box,
+.ats-section-box *,
+.ats-hero,
+.ats-hero * {{
+    box-sizing: border-box;
+}}
 .ats-stat-card {{
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    height: 100%;
+    min-height: 186px;
     border-radius: 12px;
     padding: 1rem 1.05rem;
     border: 1px solid var(--ats-border);
     box-shadow: var(--ats-shadow);
-    min-height: 186px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
+    gap: 0.55rem;
+    overflow: hidden;
     transition: transform 0.15s ease, box-shadow 0.15s ease;
 }}
 .ats-card-match {{
@@ -734,8 +764,10 @@ div[data-testid="stVerticalBlockBorderWrapper"] {{
     border: 1.5px solid {t["match_border"]};
     border-left: 5px solid #2563EB;
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 1.05rem;
+    justify-content: flex-start;
+    gap: 1rem;
 }}
 .ats-card-purple {{
     background: {t["ats_bg"]};
@@ -752,6 +784,10 @@ div[data-testid="stVerticalBlockBorderWrapper"] {{
     border-color: {t["ai_border"]};
     border-top: 3px solid #0D9488;
 }}
+.ats-stat-card > div {{
+    min-width: 0;
+    max-width: 100%;
+}}
 .ats-stat-label {{
     font-size: 0.75rem;
     font-weight: 600;
@@ -759,6 +795,8 @@ div[data-testid="stVerticalBlockBorderWrapper"] {{
     letter-spacing: 0.04em;
     color: var(--ats-muted);
     margin-bottom: 0.35rem;
+    overflow-wrap: break-word;
+    word-break: break-word;
 }}
 .ats-stat-value {{
     font-size: 1.75rem;
@@ -766,6 +804,7 @@ div[data-testid="stVerticalBlockBorderWrapper"] {{
     color: var(--ats-text);
     line-height: 1.15;
     margin-bottom: 0.25rem;
+    overflow-wrap: break-word;
 }}
 .ats-stat-value-muted {{
     font-size: 1.2rem;
@@ -773,16 +812,33 @@ div[data-testid="stVerticalBlockBorderWrapper"] {{
     color: {t["ats_val"]};
     line-height: 1.25;
     margin-bottom: 0.25rem;
+    overflow-wrap: break-word;
 }}
 .ats-stat-sub {{
     font-size: 0.8rem;
     color: var(--ats-muted);
     line-height: 1.4;
+    overflow-wrap: break-word;
+    word-break: break-word;
+}}
+.ats-score-ring-wrap {{
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    max-width: 100%;
 }}
 .ats-score-ring {{
+    display: block;
+    width: 136px;
+    height: 136px;
+    max-width: 100%;
     flex-shrink: 0;
 }}
 .ats-match-meta {{
+    flex: 1 1 150px;
+    min-width: 0;
+    max-width: 100%;
     display: flex;
     flex-direction: column;
     gap: 0.35rem;
@@ -792,28 +848,77 @@ div[data-testid="stVerticalBlockBorderWrapper"] {{
     font-weight: 700;
     color: {t["match_pct"]};
     line-height: 1.05;
+    overflow-wrap: break-word;
 }}
 
-/* Dimension breakdown & evidence cards */
+@container kpi-shell (max-width: 1040px) {{
+    .ats-kpi-grid {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }}
+}}
+@container kpi-shell (max-width: 580px) {{
+    .ats-kpi-grid {{
+        grid-template-columns: minmax(0, 1fr);
+    }}
+}}
+@container kpi-shell (max-width: 420px) {{
+    .ats-card-match {{
+        flex-direction: column;
+        align-items: flex-start;
+    }}
+    .ats-match-meta {{
+        flex: 1 1 auto;
+        width: 100%;
+    }}
+}}
+
+/* Dimension breakdown & evidence cards - Responsive CSS Grid */
+.ats-dim-grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+    gap: 0.85rem;
+    width: 100%;
+    box-sizing: border-box;
+    align-items: stretch;
+    margin-bottom: 0.65rem;
+}}
 .ats-dim-card {{
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    height: 100%;
     background-color: var(--ats-card);
     border: 1px solid var(--ats-border);
     border-radius: 11px;
     padding: 0.85rem 1rem;
     box-shadow: var(--ats-shadow);
-    margin-bottom: 0.65rem;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+    overflow: hidden;
 }}
 .ats-dim-head {{
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 0.5rem;
+    gap: 0.45rem;
+    min-width: 0;
     margin-bottom: 0.45rem;
+}}
+.ats-dim-title-wrap {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem;
+    min-width: 0;
+    flex: 1 1 auto;
 }}
 .ats-dim-title {{
     font-size: 0.9rem;
     font-weight: 700;
     color: var(--ats-text);
+    overflow-wrap: break-word;
 }}
 .ats-dim-weight {{
     font-size: 0.72rem;
@@ -823,12 +928,13 @@ div[data-testid="stVerticalBlockBorderWrapper"] {{
     border: 1px solid var(--ats-border);
     padding: 0.12rem 0.48rem;
     border-radius: 999px;
-    margin-left: 0.35rem;
+    white-space: nowrap;
 }}
 .ats-dim-score {{
     font-size: 1.05rem;
     font-weight: 700;
     color: var(--ats-text);
+    flex-shrink: 0;
 }}
 .ats-dim-bar-track {{
     width: 100%;
@@ -847,15 +953,21 @@ div[data-testid="stVerticalBlockBorderWrapper"] {{
     color: var(--ats-muted);
     line-height: 1.45;
     margin: 0;
+    overflow-wrap: break-word;
+    word-break: break-word;
 }}
 
 /* Coordinated Dashboard Analysis Sections */
 .ats-section-box {{
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
     border-radius: 12px;
     padding: 0.9rem 1.05rem;
     border: 1px solid var(--ats-border);
     box-shadow: var(--ats-shadow);
     margin-bottom: 0.65rem;
+    overflow-wrap: break-word;
 }}
 .ats-sec-green {{
     background-color: {t["sec_green_bg"]};
@@ -914,12 +1026,16 @@ div[data-testid="stVerticalBlockBorderWrapper"] {{
 }}
 .rc-pill {{
     display: inline-block;
+    box-sizing: border-box;
+    max-width: 100%;
     padding: 0.24rem 0.65rem;
     border-radius: 999px;
     font-size: 0.8rem;
     font-weight: 500;
     line-height: 1.3;
     border: 1px solid transparent;
+    overflow-wrap: break-word;
+    white-space: normal;
 }}
 .rc-pill-blue {{
     background-color: {t["pill_blue_bg"]};
@@ -982,6 +1098,12 @@ div.stButton > button[kind="secondary"] {{
     border-radius: 8px !important;
 }}
 
+@media (max-width: 1024px) {{
+    .ats-kpi-grid {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }}
+}}
+
 @media (max-width: 768px) {{
     .block-container {{
         padding-top: 3.5rem;
@@ -991,6 +1113,13 @@ div.stButton > button[kind="secondary"] {{
     .ats-hero, .ats-card-match {{
         flex-direction: column;
         align-items: flex-start;
+    }}
+    .ats-match-meta {{
+        flex: 1 1 auto;
+        width: 100%;
+    }}
+    .ats-kpi-grid {{
+        grid-template-columns: minmax(0, 1fr);
     }}
     .ats-hero-title {{
         font-size: 1.32rem;
@@ -1177,10 +1306,21 @@ def _render_score_ring_svg(score: float, theme: str = "light") -> str:
     )
 
 
+def _get_ats_badge(status_label: str) -> str:
+    """Return pill CSS class matching ATS status label."""
+    if status_label == "ATS Friendly":
+        return "rc-pill-green"
+    if status_label == "Needs Minor Fixes":
+        return "rc-pill-blue"
+    return "rc-pill-orange"
+
+
 def _render_match_score_dashboard(
     parsed_resume: ParsedResume,
     match_result: MatchResult,
     ai_analysis: GeminiAnalysisResult | None,
+    ats_result: ATSEvaluationResult | None = None,
+    ats_error: str | None = None,
     theme: str = "light",
 ) -> None:
     """Render top-level ATS analytics cards, score rationale, and document telemetry."""
@@ -1205,12 +1345,13 @@ def _render_match_score_dashboard(
             f"Weighted AI evaluation · Keyword overlap {match_result.keyword_match_score}% · "
             f"{matched_summary}"
         )
+        ring_wrap = f'<div class="ats-score-ring-wrap">{ring_svg}</div>' if ring_svg else ""
     else:
         missing_count = len(match_result.missing_keywords)
         missing_label = "Missing JD keywords (preview)"
         ai_card_value = "Unavailable"
         ai_card_sub = "AI evaluation failed — no AI score assigned"
-        ring_svg = ""
+        ring_wrap = ""
         match_label, match_pill_cls = "AI Score Unavailable", "rc-pill-orange"
         match_big_html = '<div class="ats-stat-value-muted">Unavailable</div>'
         match_meta_sub = (
@@ -1218,64 +1359,63 @@ def _render_match_score_dashboard(
             f"Baseline keyword overlap: {match_result.keyword_match_score}%"
         )
 
-    # Top 4 analytics cards: Match Score (Blue), ATS Compatibility (Purple), Missing Skills (Orange), AI Insights (Teal)
-    c1, c2, c3, c4 = st.columns([1.65, 1, 1, 1], gap="small")
-    with c1:
-        st.markdown(
-            f"""
-            <div class="ats-stat-card ats-card-match">
-                {ring_svg}
-                <div class="ats-match-meta">
-                    <div class="ats-stat-label">📊 Overall Resume Match</div>
-                    {match_big_html}
-                    <div><span class="rc-pill {match_pill_cls}">{match_label}</span></div>
-                    <div class="ats-stat-sub">{match_meta_sub}</div>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
+    if ats_result is not None:
+        ats_pill_cls = _get_ats_badge(ats_result.status_label)
+        passed_checks = sum(1 for chk in ats_result.checks if chk.status == "pass")
+        ats_value_html = (
+            f'<div class="ats-stat-value">{ats_result.ats_score}%</div>'
+            f'<div><span class="rc-pill {ats_pill_cls}">{html.escape(ats_result.status_label)}</span></div>'
         )
-    with c2:
-        st.markdown(
-            """
-            <div class="ats-stat-card ats-card-purple">
-                <div>
-                    <div class="ats-stat-label">🛡️ ATS Compatibility</div>
-                    <div class="ats-stat-value-muted">Not evaluated</div>
-                </div>
-                <div class="ats-stat-sub">
-                    Layout &amp; parser formatting check is not implemented yet.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
+        ats_sub_text = (
+            f"{passed_checks}/{len(ats_result.checks)} hygiene checks passed · "
+            f"Independent of Job Match Score"
         )
-    with c3:
-        st.markdown(
-            f"""
-            <div class="ats-stat-card ats-card-orange">
-                <div>
-                    <div class="ats-stat-label">⚠️ Missing Skills</div>
-                    <div class="ats-stat-value">{missing_count}</div>
-                </div>
-                <div class="ats-stat-sub">{missing_label}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
+    else:
+        ats_value_html = '<div class="ats-stat-value-muted">Unavailable</div>'
+        ats_sub_text = (
+            html.escape(ats_error)
+            if ats_error
+            else "ATS formatting evaluation could not be completed for this PDF."
         )
-    with c4:
-        st.markdown(
-            f"""
-            <div class="ats-stat-card ats-card-teal">
-                <div>
-                    <div class="ats-stat-label">✨ AI Insights</div>
-                    <div class="ats-stat-value-muted">{ai_card_value}</div>
-                </div>
-                <div class="ats-stat-sub">{ai_card_sub}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+
+    # Top 4 analytics cards rendered in a responsive CSS Grid container to prevent overflow/overlap
+    kpi_grid_html = (
+        '<div class="ats-kpi-shell">'
+        '<div class="ats-kpi-grid">'
+        f'<div class="ats-stat-card ats-card-match">'
+        f'{ring_wrap}'
+        f'<div class="ats-match-meta">'
+        f'<div class="ats-stat-label">📊 Overall Resume Match</div>'
+        f'{match_big_html}'
+        f'<div><span class="rc-pill {match_pill_cls}">{match_label}</span></div>'
+        f'<div class="ats-stat-sub">{match_meta_sub}</div>'
+        f'</div>'
+        f'</div>'
+        '<div class="ats-stat-card ats-card-purple">'
+        '<div>'
+        '<div class="ats-stat-label">🛡️ ATS Compatibility</div>'
+        f'{ats_value_html}'
+        '</div>'
+        f'<div class="ats-stat-sub">{ats_sub_text}</div>'
+        '</div>'
+        f'<div class="ats-stat-card ats-card-orange">'
+        f'<div>'
+        f'<div class="ats-stat-label">⚠️ Missing Skills</div>'
+        f'<div class="ats-stat-value">{missing_count}</div>'
+        f'</div>'
+        f'<div class="ats-stat-sub">{missing_label}</div>'
+        f'</div>'
+        f'<div class="ats-stat-card ats-card-teal">'
+        f'<div>'
+        f'<div class="ats-stat-label">✨ AI Insights</div>'
+        f'<div class="ats-stat-value-muted">{ai_card_value}</div>'
+        f'</div>'
+        f'<div class="ats-stat-sub">{ai_card_sub}</div>'
+        f'</div>'
+        '</div>'
+        '</div>'
+    )
+    st.markdown(kpi_grid_html, unsafe_allow_html=True)
 
     # Compact document telemetry strip
     m1, m2, m3, m4 = st.columns(4, gap="small")
@@ -1348,7 +1488,7 @@ def _render_dimension_breakdown(ai_analysis: GeminiAnalysisResult) -> None:
         return (
             f'<div class="ats-dim-card">'
             f'<div class="ats-dim-head">'
-            f'<div><span class="ats-dim-title">{html.escape(label)}</span>'
+            f'<div class="ats-dim-title-wrap"><span class="ats-dim-title">{html.escape(label)}</span>'
             f'<span class="ats-dim-weight">{int(round(weight * 100))}% weight</span></div>'
             f'<span class="ats-dim-score">{clamped:.1f}%</span>'
             f'</div>'
@@ -1359,15 +1499,8 @@ def _render_dimension_breakdown(ai_analysis: GeminiAnalysisResult) -> None:
             f'</div>'
         )
 
-    row1 = st.columns(3, gap="medium")
-    for col, dim in zip(row1, dimensions[:3]):
-        with col:
-            st.markdown(_dim_card_html(*dim), unsafe_allow_html=True)
-
-    row2 = st.columns(2, gap="medium")
-    for col, dim in zip(row2, dimensions[3:]):
-        with col:
-            st.markdown(_dim_card_html(*dim), unsafe_allow_html=True)
+    cards_html = "".join(_dim_card_html(*dim) for dim in dimensions)
+    st.markdown(f'<div class="ats-dim-grid">{cards_html}</div>', unsafe_allow_html=True)
 
     st.caption(
         f"Weighted Formula: "
@@ -1470,12 +1603,89 @@ def _render_skills_comparison(
                     st.success("All identified job description keywords appear in the resume.")
 
 
+def _render_ats_compatibility_section(
+    ats_result: ATSEvaluationResult | None,
+    ats_error: str | None,
+) -> None:
+    """Render explainable ATS formatting/parseability checks and scope limitations."""
+    st.subheader("🛡️ ATS Compatibility & Formatting Analysis")
+    if ats_result is None:
+        st.warning(
+            ats_error or "ATS compatibility evaluation could not be completed for this PDF."
+        )
+        return
+
+    status_styles = {
+        "pass": ("PASS", "#16A34A", "rc-pill-green"),
+        "warn": ("WARN", "#F59E0B", "rc-pill-orange"),
+        "fail": ("FAIL", "#DC2626", "rc-pill-orange"),
+    }
+
+    cards_html = ""
+    for chk in ats_result.checks:
+        badge_label, bar_color, pill_cls = status_styles.get(
+            chk.status, ("INFO", "#2563EB", "rc-pill-blue")
+        )
+        pct = round((chk.score / chk.max_score) * 100, 1) if chk.max_score > 0 else 0.0
+        cards_html += (
+            '<div class="ats-dim-card">'
+            '<div class="ats-dim-head">'
+            f'<div class="ats-dim-title-wrap"><span class="ats-dim-title">{html.escape(chk.name)}</span>'
+            f'<span class="rc-pill {pill_cls}">{badge_label}</span></div>'
+            f'<span class="ats-dim-score">{chk.score}/{chk.max_score}</span>'
+            '</div>'
+            '<div class="ats-dim-bar-track">'
+            f'<div class="ats-dim-bar-fill" style="width:{pct:.1f}%;background:{bar_color};"></div>'
+            '</div>'
+            f'<p class="ats-dim-why">{html.escape(chk.details)}</p>'
+            '</div>'
+        )
+    st.markdown(f'<div class="ats-dim-grid">{cards_html}</div>', unsafe_allow_html=True)
+
+    if ats_result.warnings or ats_result.suggestions:
+        col_warn, col_sug = st.columns(2, gap="medium")
+        with col_warn:
+            _render_colored_section(
+                "⚠️ ATS Parsing Warnings",
+                ats_result.warnings,
+                "ats-sec-orange",
+                "No structural ATS parsing warnings detected.",
+            )
+        with col_sug:
+            _render_colored_section(
+                "🛠️ ATS Formatting Suggestions",
+                ats_result.suggestions,
+                "ats-sec-blue",
+                "No formatting adjustments required.",
+                numbered=True,
+            )
+
+    with st.expander("ℹ️ Supported ATS Checks & Limitations", expanded=False):
+        c_sup, c_lim = st.columns(2, gap="medium")
+        with c_sup:
+            _render_colored_section(
+                "Checks Performed",
+                ats_result.supported_checks,
+                "ats-sec-green",
+                "No checks recorded.",
+            )
+        with c_lim:
+            _render_colored_section(
+                "Scope & Known Limitations",
+                ats_result.unsupported_limitations,
+                "ats-sec-purple",
+                "No limitations recorded.",
+            )
+
+
 def _render_results(results: dict[str, Any], theme: str = "light") -> None:
     """Render persisted screening results in a clean ATS analytics hierarchy."""
     parsed_resume: ParsedResume = results["parsed_resume"]
     match_result: MatchResult = results["match_result"]
     ai_analysis: GeminiAnalysisResult | None = results["ai_analysis"]
     ai_error: str | None = results["ai_error"]
+    ats_result: ATSEvaluationResult | None = results.get("ats_result")
+    ats_error: str | None = results.get("ats_error")
     job_title: str = results.get("job_title", "")
     company_name: str = results.get("company_name", "")
 
@@ -1500,11 +1710,19 @@ def _render_results(results: dict[str, Any], theme: str = "light") -> None:
 
     # Top-level 4 analytics cards + telemetry
     _render_match_score_dashboard(
-        parsed_resume, match_result, ai_analysis, theme=theme
+        parsed_resume,
+        match_result,
+        ai_analysis,
+        ats_result=ats_result,
+        ats_error=ats_error,
+        theme=theme,
     )
 
     if ai_analysis is not None:
         _render_dimension_breakdown(ai_analysis)
+
+    # Dedicated ATS formatting & parseability breakdown (independent of Job Match Score)
+    _render_ats_compatibility_section(ats_result, ats_error)
 
     # Matched Skills & Missing Skills
     _render_skills_comparison(match_result, ai_analysis)
@@ -1620,7 +1838,7 @@ def _build_analysis_cache_key(
 ) -> str:
     """Return a deterministic key for identical resume PDF bytes, JD, and target role."""
     digest = hashlib.sha256()
-    digest.update(b"v2\x00")
+    digest.update(b"v3\x00")
     digest.update(pdf_bytes)
     digest.update(b"\x00")
     digest.update(job_description.strip().encode("utf-8"))
@@ -1672,6 +1890,8 @@ def _run_analysis(
             st.session_state[_ANALYSIS_STATE_KEY] = {
                 "parsed_resume": cached["parsed_resume"],
                 "match_result": cached["match_result"],
+                "ats_result": cached.get("ats_result"),
+                "ats_error": cached.get("ats_error"),
                 "ai_analysis": cached["ai_analysis"],
                 "ai_error": None,
                 "job_title": job_title,
@@ -1698,6 +1918,15 @@ def _run_analysis(
             "Please verify your PDF and try again."
         )
         return
+
+    ats_result: ATSEvaluationResult | None = None
+    ats_error: str | None = None
+    try:
+        ats_result = evaluate_resume_ats(pdf_bytes, parsed_resume.text)
+    except ATSEvaluationError as exc:
+        ats_error = f"ATS Evaluation Error: {exc}"
+    except Exception:
+        ats_error = "ATS compatibility evaluation could not be completed due to an unexpected error."
 
     ai_analysis: GeminiAnalysisResult | None = None
     ai_error: str | None = None
@@ -1751,6 +1980,8 @@ def _run_analysis(
         analysis_cache[cache_key] = {
             "parsed_resume": parsed_resume,
             "match_result": match_result,
+            "ats_result": ats_result,
+            "ats_error": ats_error,
             "ai_analysis": ai_analysis,
         }
         st.session_state[_ANALYSIS_CACHE_KEY] = analysis_cache
@@ -1758,6 +1989,8 @@ def _run_analysis(
     st.session_state[_ANALYSIS_STATE_KEY] = {
         "parsed_resume": parsed_resume,
         "match_result": match_result,
+        "ats_result": ats_result,
+        "ats_error": ats_error,
         "ai_analysis": ai_analysis,
         "ai_error": ai_error,
         "job_title": job_title,
