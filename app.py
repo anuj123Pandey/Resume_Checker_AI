@@ -16,6 +16,7 @@ if not hasattr(job_matcher, "GeminiRateLimitError"):
     importlib.reload(job_matcher)
 
 from job_matcher import (
+    DEFAULT_SCORING_WEIGHTS,
     GEMINI_FALLBACK_MODEL,
     GEMINI_MODEL,
     GeminiAPIError,
@@ -793,6 +794,61 @@ div[data-testid="stVerticalBlockBorderWrapper"] {{
     line-height: 1.05;
 }}
 
+/* Dimension breakdown & evidence cards */
+.ats-dim-card {{
+    background-color: var(--ats-card);
+    border: 1px solid var(--ats-border);
+    border-radius: 11px;
+    padding: 0.85rem 1rem;
+    box-shadow: var(--ats-shadow);
+    margin-bottom: 0.65rem;
+}}
+.ats-dim-head {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.45rem;
+}}
+.ats-dim-title {{
+    font-size: 0.9rem;
+    font-weight: 700;
+    color: var(--ats-text);
+}}
+.ats-dim-weight {{
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--ats-muted);
+    background-color: var(--ats-hover-bg);
+    border: 1px solid var(--ats-border);
+    padding: 0.12rem 0.48rem;
+    border-radius: 999px;
+    margin-left: 0.35rem;
+}}
+.ats-dim-score {{
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: var(--ats-text);
+}}
+.ats-dim-bar-track {{
+    width: 100%;
+    height: 7px;
+    border-radius: 999px;
+    background-color: var(--ats-border);
+    overflow: hidden;
+    margin-bottom: 0.5rem;
+}}
+.ats-dim-bar-fill {{
+    height: 100%;
+    border-radius: 999px;
+}}
+.ats-dim-why {{
+    font-size: 0.82rem;
+    color: var(--ats-muted);
+    line-height: 1.45;
+    margin: 0;
+}}
+
 /* Coordinated Dashboard Analysis Sections */
 .ats-section-box {{
     border-radius: 12px;
@@ -1127,31 +1183,40 @@ def _render_match_score_dashboard(
     ai_analysis: GeminiAnalysisResult | None,
     theme: str = "light",
 ) -> None:
-    """Render the four top-level colored ATS analytics cards and document telemetry."""
+    """Render top-level ATS analytics cards, score rationale, and document telemetry."""
     if ai_analysis is not None:
-        missing_count = len(ai_analysis.required_skills_missing)
+        display_score = ai_analysis.match_score
+        missing_count = len(ai_analysis.missing_skills)
         missing_label = "Required skills missing"
         ai_card_value = "Completed"
         ai_card_sub = (
             f"Model: {html.escape(ai_analysis.model_used)} · "
-            f"{len(ai_analysis.resume_strengths)} strengths · "
-            f"{len(ai_analysis.improvement_suggestions)} actions"
+            f"{len(ai_analysis.strengths)} strengths · "
+            f"{len(ai_analysis.recommendations)} actions"
         )
         matched_summary = (
-            f"{len(ai_analysis.matching_skills)} matching AI skills · "
-            f"{len(ai_analysis.relevant_skills_found)} relevant total"
+            f"{len(ai_analysis.matched_skills)} matched AI skills · "
+            f"Weighted fit score"
+        )
+        ring_svg = _render_score_ring_svg(display_score, theme=theme)
+        match_label, match_pill_cls = _get_match_label(display_score)
+        match_big_html = f'<div class="ats-match-big">{display_score}%</div>'
+        match_meta_sub = (
+            f"Weighted AI evaluation · Keyword overlap {match_result.keyword_match_score}% · "
+            f"{matched_summary}"
         )
     else:
         missing_count = len(match_result.missing_keywords)
         missing_label = "Missing JD keywords (preview)"
         ai_card_value = "Unavailable"
-        ai_card_sub = "PDF extraction & keyword score active"
-        matched_summary = (
-            f"{len(match_result.matched_keywords)}/{match_result.total_jd_keywords} JD terms"
+        ai_card_sub = "AI evaluation failed — no AI score assigned"
+        ring_svg = ""
+        match_label, match_pill_cls = "AI Score Unavailable", "rc-pill-orange"
+        match_big_html = '<div class="ats-stat-value-muted">Unavailable</div>'
+        match_meta_sub = (
+            f"AI evaluation required for overall score · "
+            f"Baseline keyword overlap: {match_result.keyword_match_score}%"
         )
-
-    ring_svg = _render_score_ring_svg(match_result.keyword_match_score, theme=theme)
-    match_label, match_pill_cls = _get_match_label(match_result.keyword_match_score)
 
     # Top 4 analytics cards: Match Score (Blue), ATS Compatibility (Purple), Missing Skills (Orange), AI Insights (Teal)
     c1, c2, c3, c4 = st.columns([1.65, 1, 1, 1], gap="small")
@@ -1161,12 +1226,10 @@ def _render_match_score_dashboard(
             <div class="ats-stat-card ats-card-match">
                 {ring_svg}
                 <div class="ats-match-meta">
-                    <div class="ats-stat-label">📊 Match Score</div>
-                    <div class="ats-match-big">{match_result.keyword_match_score}%</div>
+                    <div class="ats-stat-label">📊 Overall Resume Match</div>
+                    {match_big_html}
                     <div><span class="rc-pill {match_pill_cls}">{match_label}</span></div>
-                    <div class="ats-stat-sub">
-                        {len(match_result.matched_keywords)}/{match_result.total_jd_keywords} JD keywords · {matched_summary}
-                    </div>
+                    <div class="ats-stat-sub">{match_meta_sub}</div>
                 </div>
             </div>
             """,
@@ -1222,8 +1285,97 @@ def _render_match_score_dashboard(
     m4.metric("Keyword Match", f"{match_result.keyword_match_score}%")
 
     st.info(
-        "**Score Note:** Keyword match score represents resume and job-description keyword overlap. "
-        "It is not an AI hiring probability."
+        "**Score Note:** Overall Resume Match is calculated transparently using weighted "
+        "evaluation dimensions: Technical Skills (35%), Experience (25%), Projects (20%), "
+        "Education (10%), and Keywords & Responsibilities (10%). "
+        "Keyword Match shows literal normalized JD overlap and is not an AI hiring probability."
+    )
+
+
+def _render_dimension_breakdown(ai_analysis: GeminiAnalysisResult) -> None:
+    """Render weighted dimension scores and evidence-backed score explanations."""
+    st.subheader("📈 Score Breakdown & Evidence")
+    _render_colored_section(
+        "📝 Evaluation Summary",
+        [ai_analysis.summary],
+        "ats-sec-blue",
+        "No evaluation summary provided.",
+    )
+
+    exp = ai_analysis.score_explanations
+    dimensions = [
+        (
+            "🛠️ Technical Skills Match",
+            DEFAULT_SCORING_WEIGHTS["technical_skills"],
+            ai_analysis.technical_skills_score,
+            exp.technical_skills or "Evaluated required vs. candidate technical skills coverage.",
+            "#2563EB",
+        ),
+        (
+            "💼 Experience Match",
+            DEFAULT_SCORING_WEIGHTS["experience"],
+            ai_analysis.experience_score,
+            exp.experience or "Evaluated relevance of internships/work history to role seniority.",
+            "#7C3AED",
+        ),
+        (
+            "🚀 Projects Match",
+            DEFAULT_SCORING_WEIGHTS["projects"],
+            ai_analysis.projects_score,
+            exp.projects or "Evaluated practical implementation and technologies demonstrated in projects.",
+            "#0D9488",
+        ),
+        (
+            "🎓 Education Match",
+            DEFAULT_SCORING_WEIGHTS["education"],
+            ai_analysis.education_score,
+            exp.education or "Evaluated degrees, coursework, and certifications against JD expectations.",
+            "#16A34A",
+        ),
+        (
+            "🔑 Keywords & Responsibilities",
+            DEFAULT_SCORING_WEIGHTS["keywords"],
+            ai_analysis.keywords_score,
+            exp.keywords or "Evaluated contextual presence of role keywords and responsibilities.",
+            "#F59E0B",
+        ),
+    ]
+
+    def _dim_card_html(
+        label: str, weight: float, score: float, reason: str, accent: str
+    ) -> str:
+        clamped = min(max(score, 0.0), 100.0)
+        return (
+            f'<div class="ats-dim-card">'
+            f'<div class="ats-dim-head">'
+            f'<div><span class="ats-dim-title">{html.escape(label)}</span>'
+            f'<span class="ats-dim-weight">{int(round(weight * 100))}% weight</span></div>'
+            f'<span class="ats-dim-score">{clamped:.1f}%</span>'
+            f'</div>'
+            f'<div class="ats-dim-bar-track">'
+            f'<div class="ats-dim-bar-fill" style="width:{clamped:.1f}%;background:{accent};"></div>'
+            f'</div>'
+            f'<p class="ats-dim-why">{html.escape(reason)}</p>'
+            f'</div>'
+        )
+
+    row1 = st.columns(3, gap="medium")
+    for col, dim in zip(row1, dimensions[:3]):
+        with col:
+            st.markdown(_dim_card_html(*dim), unsafe_allow_html=True)
+
+    row2 = st.columns(2, gap="medium")
+    for col, dim in zip(row2, dimensions[3:]):
+        with col:
+            st.markdown(_dim_card_html(*dim), unsafe_allow_html=True)
+
+    st.caption(
+        f"Weighted Formula: "
+        f"0.35×{ai_analysis.technical_skills_score:.1f} + "
+        f"0.25×{ai_analysis.experience_score:.1f} + "
+        f"0.20×{ai_analysis.projects_score:.1f} + "
+        f"0.10×{ai_analysis.education_score:.1f} + "
+        f"0.10×{ai_analysis.keywords_score:.1f} = **{ai_analysis.match_score:.1f}%**"
     )
 
 
@@ -1233,6 +1385,10 @@ def _render_interview_questions(questions: list[str]) -> None:
     st.caption(
         "Five screening questions grounded in your resume experience and target job description."
     )
+
+    if not questions:
+        st.info("Interview questions are not included in this evaluation.")
+        return
 
     for idx, question in enumerate(questions, start=1):
         with st.container(border=True):
@@ -1347,48 +1503,59 @@ def _render_results(results: dict[str, Any], theme: str = "light") -> None:
         parsed_resume, match_result, ai_analysis, theme=theme
     )
 
+    if ai_analysis is not None:
+        _render_dimension_breakdown(ai_analysis)
+
     # Matched Skills & Missing Skills
     _render_skills_comparison(match_result, ai_analysis)
 
     if ai_analysis is None:
         st.error(ai_error or "Gemini AI analysis is unavailable.")
     else:
+        col_exp, col_proj = st.columns(2, gap="medium")
+        with col_exp:
+            _render_colored_section(
+                "💼 Relevant Experience",
+                ai_analysis.relevant_experience,
+                "ats-sec-purple",
+                "No directly relevant work experience stated in the resume.",
+            )
+        with col_proj:
+            _render_colored_section(
+                "🛠️ Project Analysis",
+                ai_analysis.project_analysis,
+                "ats-sec-teal",
+                "No relevant project experience explicitly stated in the resume.",
+            )
+
         # Coordinated colored analysis sections
         col_str, col_weak = st.columns(2, gap="medium")
         with col_str:
             _render_colored_section(
                 "✅ Resume Strengths",
-                ai_analysis.resume_strengths,
+                ai_analysis.strengths,
                 "ats-sec-green",
                 "No specific strengths highlighted.",
             )
         with col_weak:
             _render_colored_section(
                 "🟠 Areas for Improvement",
-                ai_analysis.resume_weaknesses,
+                ai_analysis.weaknesses,
                 "ats-sec-orange",
                 "No specific areas for improvement highlighted.",
             )
 
-        col_act, col_proj = st.columns(2, gap="medium")
-        with col_act:
-            _render_colored_section(
-                "💡 Recommended Actions",
-                ai_analysis.improvement_suggestions,
-                "ats-sec-blue",
-                "No recommended actions provided.",
-                numbered=True,
-            )
-        with col_proj:
-            _render_colored_section(
-                "🛠️ Relevant Project Experience",
-                ai_analysis.relevant_project_experience,
-                "ats-sec-teal",
-                "No relevant project experience explicitly stated in the resume.",
-            )
+        _render_colored_section(
+            "💡 Actionable Recommendations",
+            ai_analysis.recommendations,
+            "ats-sec-blue",
+            "No actionable recommendations provided.",
+            numbered=True,
+        )
 
         # Interview Questions
-        _render_interview_questions(ai_analysis.interview_questions)
+        if ai_analysis.interview_questions:
+            _render_interview_questions(ai_analysis.interview_questions)
 
     # Compact inspection drawers for baseline keyword breakdown & extracted PDF text
     with st.expander("🔎 Baseline Keyword Overlap Details", expanded=False):
@@ -1444,12 +1611,23 @@ def _get_streamlit_secret_api_key() -> str | None:
     return None
 
 
-def _build_analysis_cache_key(pdf_bytes: bytes, job_description: str) -> str:
-    """Return a deterministic key for identical resume PDF bytes and job description text."""
+def _build_analysis_cache_key(
+    pdf_bytes: bytes,
+    job_description: str,
+    *,
+    job_title: str = "",
+    company_name: str = "",
+) -> str:
+    """Return a deterministic key for identical resume PDF bytes, JD, and target role."""
     digest = hashlib.sha256()
+    digest.update(b"v2\x00")
     digest.update(pdf_bytes)
     digest.update(b"\x00")
     digest.update(job_description.strip().encode("utf-8"))
+    digest.update(b"\x00")
+    digest.update(job_title.strip().encode("utf-8"))
+    digest.update(b"\x00")
+    digest.update(company_name.strip().encode("utf-8"))
     return digest.hexdigest()
 
 
@@ -1481,19 +1659,25 @@ def _run_analysis(
         return
 
     pdf_bytes = uploaded_file.getvalue()
-    cache_key = _build_analysis_cache_key(pdf_bytes, job_description)
+    cache_key = _build_analysis_cache_key(
+        pdf_bytes,
+        job_description,
+        job_title=job_title,
+        company_name=company_name,
+    )
     analysis_cache = st.session_state.get(_ANALYSIS_CACHE_KEY)
     if isinstance(analysis_cache, dict) and cache_key in analysis_cache:
         cached = analysis_cache[cache_key]
-        st.session_state[_ANALYSIS_STATE_KEY] = {
-            "parsed_resume": cached["parsed_resume"],
-            "match_result": cached["match_result"],
-            "ai_analysis": cached["ai_analysis"],
-            "ai_error": None,
-            "job_title": job_title,
-            "company_name": company_name,
-        }
-        return
+        if isinstance(cached.get("ai_analysis"), GeminiAnalysisResult):
+            st.session_state[_ANALYSIS_STATE_KEY] = {
+                "parsed_resume": cached["parsed_resume"],
+                "match_result": cached["match_result"],
+                "ai_analysis": cached["ai_analysis"],
+                "ai_error": None,
+                "job_title": job_title,
+                "company_name": company_name,
+            }
+            return
 
     try:
         with st.spinner("Extracting PDF text and calculating baseline keyword match..."):

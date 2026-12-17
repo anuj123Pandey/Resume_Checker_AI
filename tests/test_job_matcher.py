@@ -216,10 +216,11 @@ def test_gemini_success_with_primary_model(sample_analysis_json: str) -> None:
     assert call_kwargs["model"] == "gemini-3.5-flash-lite"
     assert job_matcher.GEMINI_TIMEOUT_MS == 12_000
     assert call_kwargs["config"].http_options.timeout == 12_000
-    assert call_kwargs["config"].max_output_tokens == 1200
+    assert call_kwargs["config"].max_output_tokens == 2048
     assert result.model_used == "gemini-3.5-flash-lite"
     assert len(result.interview_questions) == 5
-    assert result.matching_skills == ["Python", "FastAPI"]
+    assert result.matching_skills == ["Python", "FastAPI", "SQL"]
+    assert result.match_score == 84.8
 
 
 def test_gemini_timeout_retries_bounded_and_recovers(
@@ -550,7 +551,7 @@ def test_markdown_fenced_valid_json_parses(sample_analysis_json: str) -> None:
 
 def test_missing_required_schema_field_raises(sample_analysis_payload: dict) -> None:
     """Missing any required analysis field should fail Pydantic validation."""
-    del sample_analysis_payload["resume_strengths"]
+    del sample_analysis_payload["strengths"]
     with pytest.raises(job_matcher.GeminiValidationError, match="schema validation"):
         job_matcher._parse_and_validate_response(json.dumps(sample_analysis_payload))
 
@@ -575,6 +576,245 @@ def test_interview_questions_must_be_exactly_five(
 
 def test_non_string_list_entries_fail_validation(sample_analysis_payload: dict) -> None:
     """Non-string elements inside analysis lists must fail validation."""
-    sample_analysis_payload["matching_skills"] = ["Python", 123]
+    sample_analysis_payload["matched_skills"] = ["Python", 123]
     with pytest.raises(job_matcher.GeminiValidationError, match="schema validation"):
         job_matcher._parse_and_validate_response(json.dumps(sample_analysis_payload))
+
+
+# ---------------------------------------------------------------------------
+# Weighted scoring, skill normalization, and evaluation accuracy tests
+# ---------------------------------------------------------------------------
+
+
+def test_weighted_match_score_formula_and_configurable_weights() -> None:
+    """Weighted score formula must follow 35/25/20/10/10 and support custom weights."""
+    default_score = job_matcher.calculate_weighted_match_score(
+        technical_skills_score=80,
+        experience_score=60,
+        projects_score=90,
+        education_score=100,
+        keywords_score=70,
+    )
+    # 0.35*80 + 0.25*60 + 0.20*90 + 0.10*100 + 0.10*70 = 28 + 15 + 18 + 10 + 7 = 78.0
+    assert default_score == 78.0
+
+    custom = job_matcher.ScoringWeights(
+        technical_skills=0.50,
+        experience=0.20,
+        projects=0.15,
+        education=0.10,
+        keywords=0.05,
+    )
+    custom_score = job_matcher.calculate_weighted_match_score(
+        technical_skills_score=100,
+        experience_score=50,
+        projects_score=80,
+        education_score=100,
+        keywords_score=40,
+        weights=custom,
+    )
+    # 50 + 10 + 12 + 10 + 2 = 84.0
+    assert custom_score == 84.0
+
+    with pytest.raises(ValueError, match="sum to 1.0"):
+        job_matcher.ScoringWeights(
+            technical_skills=0.5, experience=0.5, projects=0.2, education=0.1, keywords=0.1
+        )
+
+
+def test_skill_normalization_equivalents_and_anti_collision() -> None:
+    """Equivalent skills normalize identically while Java and JavaScript stay distinct."""
+    assert job_matcher.skills_equivalent("Java", "Java Programming") is True
+    assert job_matcher.skills_equivalent("JS", "JavaScript") is True
+    assert job_matcher.skills_equivalent("React", "React.js") is True
+    assert job_matcher.skills_equivalent("Postgres", "PostgreSQL") is True
+    assert job_matcher.skills_equivalent("K8s", "Kubernetes") is True
+
+    # Critical anti-collision checks
+    assert job_matcher.skills_equivalent("Java", "JavaScript") is False
+    assert job_matcher.skills_equivalent("Java Programming", "JS") is False
+
+    # Keyword matching leverages skill normalization and blocks Java<->JavaScript confusion
+    equivalent_match = job_matcher.analyze_resume_against_job(
+        resume_text="Experienced in JS, React, Java Programming, and Postgres.",
+        job_description="Required: JavaScript, React.js, Java, PostgreSQL.",
+    )
+    assert equivalent_match.keyword_match_score == 100.0
+    assert equivalent_match.missing_keywords == []
+
+    collision_check = job_matcher.analyze_resume_against_job(
+        resume_text="5 years building Spring Boot apps with Java Programming.",
+        job_description="Looking for JavaScript and React.js frontend engineer.",
+    )
+    assert collision_check.matched_keywords == []
+    assert "javascript" in collision_check.missing_keywords
+
+
+def test_keyword_stuffing_does_not_inflate_score() -> None:
+    """Repeating matched terms excessively must not inflate score beyond true JD coverage."""
+    stuffed = ("Python " * 50) + "SQL"
+    jd = "Need Python SQL Docker Kubernetes AWS"
+    result = job_matcher.analyze_resume_against_job(stuffed, jd)
+    assert result.total_jd_keywords == 5
+    assert result.matched_keywords == ["python", "sql"]
+    assert result.keyword_match_score == 40.0
+
+
+def test_gemini_validation_recomputes_score_and_rejects_bad_scores(
+    sample_analysis_payload: dict,
+) -> None:
+    """Schema recomputes inconsistent overall match_score and rejects out-of-range/bool values."""
+    # Even if Gemini returned an arbitrary 33.0 overall score, formula aligns it to components
+    sample_analysis_payload["match_score"] = 33.0
+    parsed = job_matcher._parse_and_validate_response(json.dumps(sample_analysis_payload))
+    assert parsed.match_score == 84.8
+
+    # Equivalent skills in matched_skills remove false duplicate from missing_skills
+    sample_analysis_payload["matched_skills"] = ["JavaScript", "React"]
+    sample_analysis_payload["missing_skills"] = ["JS", "React.js", "Docker"]
+    deduped = job_matcher._parse_and_validate_response(json.dumps(sample_analysis_payload))
+    assert deduped.missing_skills == ["Docker"]
+
+    for bad_score in (-1, 105, True, "N/A", None):
+        bad_payload = dict(sample_analysis_payload)
+        bad_payload["technical_skills_score"] = bad_score
+        with pytest.raises(job_matcher.GeminiValidationError, match="schema validation"):
+            job_matcher._parse_and_validate_response(json.dumps(bad_payload))
+
+
+def _make_mock_payload(
+    *,
+    tech: float,
+    exp: float,
+    proj: float,
+    edu: float,
+    kw: float,
+    matched: list[str],
+    missing: list[str],
+    relevant_exp: list[str],
+    summary: str,
+) -> str:
+    return json.dumps(
+        {
+            "match_score": 0,  # Intentionally zero to verify deterministic recalculation
+            "technical_skills_score": tech,
+            "experience_score": exp,
+            "projects_score": proj,
+            "education_score": edu,
+            "keywords_score": kw,
+            "matched_skills": matched,
+            "missing_skills": missing,
+            "relevant_experience": relevant_exp,
+            "project_analysis": ["Project evaluation evidence from resume."],
+            "strengths": ["Evidence-backed resume strength."],
+            "weaknesses": ["Evidence-backed gap relative to JD."],
+            "recommendations": ["Targeted improvement suggestion."],
+            "summary": summary,
+            "score_explanations": {
+                "technical_skills": f"Tech coverage scored {tech}%.",
+                "experience": f"Experience relevance scored {exp}%.",
+                "projects": f"Projects scored {proj}%.",
+                "education": f"Education scored {edu}%.",
+                "keywords": f"Contextual keywords scored {kw}%.",
+            },
+            "interview_questions": [
+                "Question 1?",
+                "Question 2?",
+                "Question 3?",
+                "Question 4?",
+                "Question 5?",
+            ],
+        }
+    )
+
+
+def test_scoring_scenarios_high_unrelated_fresher_moderate() -> None:
+    """Verify high-fit, unrelated, entry-level fresher, and moderate resumes score distinctly."""
+    def _run_with_mock(resume: str, jd: str, raw_json: str) -> job_matcher.GeminiAnalysisResult:
+        client = MagicMock()
+        client.models.generate_content.return_value = SimpleNamespace(text=raw_json)
+        with patch.object(job_matcher, "_load_api_key", return_value="fake-key"), \
+             patch.object(job_matcher.genai, "Client", return_value=client):
+            return job_matcher.analyze_resume_with_gemini(resume, jd)
+
+    # Test 1: Highly relevant resume vs matching JD -> High score
+    high_res = _run_with_mock(
+        "Senior Python FastAPI Docker AWS PostgreSQL Engineer (5 yrs)",
+        "Hiring Senior Python FastAPI Docker AWS PostgreSQL Engineer",
+        _make_mock_payload(
+            tech=92, exp=90, proj=88, edu=90, kw=85,
+            matched=["Python", "FastAPI", "Docker", "AWS", "PostgreSQL"],
+            missing=[],
+            relevant_exp=["5 yrs backend engineering matching FastAPI/AWS JD."],
+            summary="Strong end-to-end fit across stack and experience.",
+        ),
+    )
+    assert high_res.match_score == 89.8  # 32.2 + 22.5 + 17.6 + 9.0 + 8.5
+
+    # Test 2: Unrelated technical skills -> Low score
+    low_res = _run_with_mock(
+        "Embedded C++ PLC & VHDL Firmware Engineer",
+        "Hiring React TypeScript GraphQL Frontend Designer",
+        _make_mock_payload(
+            tech=10, exp=15, proj=15, edu=60, kw=10,
+            matched=[],
+            missing=["React", "TypeScript", "GraphQL"],
+            relevant_exp=[],
+            summary="Minimal overlap; embedded hardware resume does not match frontend React JD.",
+        ),
+    )
+    assert low_res.match_score == 17.2  # round(17.25, 1) -> 17.2
+
+    # Test 3: Fresher resume vs entry-level JD -> Fair score without senior experience penalty
+    fresher_res = _run_with_mock(
+        "B.Tech CS 2026 Fresher; Python, React, PostgreSQL projects; 2-month internship",
+        "Entry-Level Software Engineer (0-1 years); fresher graduates welcome",
+        _make_mock_payload(
+            tech=80, exp=75, proj=85, edu=95, kw=75,
+            matched=["Python", "React", "PostgreSQL"],
+            missing=["Docker"],
+            relevant_exp=["2-month software internship aligns with entry-level expectations."],
+            summary="Strong entry-level alignment backed by projects and CS degree.",
+        ),
+    )
+    assert fresher_res.match_score == 80.8  # 28 + 18.75 + 17 + 9.5 + 7.5
+
+    # Test 4: Partial match with several missing requirements -> Moderate score
+    mod_res = _run_with_mock(
+        "Python & SQL Data Analyst (2 yrs)",
+        "Cloud Data Engineer: Python, SQL, Spark, Kafka, Airflow, AWS Redshift",
+        _make_mock_payload(
+            tech=50, exp=55, proj=50, edu=80, kw=50,
+            matched=["Python", "SQL"],
+            missing=["Spark", "Kafka", "Airflow", "AWS Redshift"],
+            relevant_exp=["2 yrs SQL reporting; lacks distributed streaming pipelines."],
+            summary="Moderate fit on Python/SQL; missing big-data pipeline stack.",
+        ),
+    )
+    assert 40.0 <= mod_res.match_score < 70.0
+    assert high_res.match_score > fresher_res.match_score > mod_res.match_score > low_res.match_score
+    assert "fresher" in job_matcher._GEMINI_SYSTEM_INSTRUCTION.lower()
+
+
+def test_minimal_fourteen_key_section3_payload_validates() -> None:
+    """Exact 14-key Gemini schema without interview_questions also validates and computes match_score."""
+    payload = {
+        "match_score": 0,
+        "technical_skills_score": 70,
+        "experience_score": 60,
+        "projects_score": 80,
+        "education_score": 90,
+        "keywords_score": 75,
+        "matched_skills": ["Python", "SQL"],
+        "missing_skills": ["Kafka"],
+        "relevant_experience": ["Backend intern"],
+        "project_analysis": ["Built REST service"],
+        "strengths": ["Solid Python foundation"],
+        "weaknesses": ["No streaming experience"],
+        "recommendations": ["Add Kafka hands-on project"],
+        "summary": "Solid fit for backend roles with one streaming gap.",
+    }
+    parsed = job_matcher._parse_and_validate_response(json.dumps(payload))
+    # 0.35*70 + 0.25*60 + 0.20*80 + 0.10*90 + 0.10*75 = 24.5 + 15 + 16 + 9 + 7.5 = 72.0
+    assert parsed.match_score == 72.0
+    assert parsed.interview_questions == []

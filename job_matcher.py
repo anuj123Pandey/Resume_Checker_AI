@@ -4,26 +4,47 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import re
 import time
-from typing import Callable
+from typing import Callable, Mapping
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
-from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_FALLBACK_MODEL = "gemini-3.1-flash-lite"
 GEMINI_TIMEOUT_MS = 12_000
-GEMINI_MAX_OUTPUT_TOKENS = 1200
+GEMINI_MAX_OUTPUT_TOKENS = 2048
 MAX_RETRIES = 1
 RETRY_BASE_DELAY_SECONDS = 0.5
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({500, 502, 503, 504})
 _ENV_PATH = Path(__file__).resolve().parent / ".env"
+
+# Configurable weighted scoring rubric (must sum to 1.0):
+# A. Technical Skills (35%), B. Relevant Experience (25%),
+# C. Projects & Practical Implementation (20%), D. Education (10%),
+# E. Job-Specific Keywords & Responsibilities (10%).
+DEFAULT_SCORING_WEIGHTS: dict[str, float] = {
+    "technical_skills": 0.35,
+    "experience": 0.25,
+    "projects": 0.20,
+    "education": 0.10,
+    "keywords": 0.10,
+}
 
 
 class JobMatchError(Exception):
@@ -58,6 +79,88 @@ class GeminiValidationError(JobMatchError):
 
 
 @dataclass(frozen=True)
+class ScoringWeights:
+    """Configurable dimension weights for calculating the overall resume match score."""
+
+    technical_skills: float = DEFAULT_SCORING_WEIGHTS["technical_skills"]
+    experience: float = DEFAULT_SCORING_WEIGHTS["experience"]
+    projects: float = DEFAULT_SCORING_WEIGHTS["projects"]
+    education: float = DEFAULT_SCORING_WEIGHTS["education"]
+    keywords: float = DEFAULT_SCORING_WEIGHTS["keywords"]
+
+    def __post_init__(self) -> None:
+        values = (
+            self.technical_skills,
+            self.experience,
+            self.projects,
+            self.education,
+            self.keywords,
+        )
+        if any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0
+            for v in values
+        ):
+            raise ValueError("All scoring weights must be non-negative finite numbers.")
+        total = sum(values)
+        if not math.isclose(total, 1.0, rel_tol=1e-4, abs_tol=1e-4):
+            raise ValueError(f"Scoring weights must sum to 1.0 (got {total:.4f}).")
+
+    def as_dict(self) -> dict[str, float]:
+        """Return configured weights as a plain dictionary."""
+        return {
+            "technical_skills": float(self.technical_skills),
+            "experience": float(self.experience),
+            "projects": float(self.projects),
+            "education": float(self.education),
+            "keywords": float(self.keywords),
+        }
+
+
+def calculate_weighted_match_score(
+    *,
+    technical_skills_score: float,
+    experience_score: float,
+    projects_score: float,
+    education_score: float,
+    keywords_score: float,
+    weights: ScoringWeights | Mapping[str, float] | None = None,
+) -> float:
+    """Compute transparent weighted overall match percentage from component scores (0-100)."""
+    if weights is None:
+        resolved = ScoringWeights()
+    elif isinstance(weights, ScoringWeights):
+        resolved = weights
+    else:
+        resolved = ScoringWeights(
+            technical_skills=weights["technical_skills"],
+            experience=weights["experience"],
+            projects=weights["projects"],
+            education=weights["education"],
+            keywords=weights["keywords"],
+        )
+
+    components = {
+        "technical_skills": technical_skills_score,
+        "experience": experience_score,
+        "projects": projects_score,
+        "education": education_score,
+        "keywords": keywords_score,
+    }
+    for name, val in components.items():
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(val)
+            or not (0.0 <= float(val) <= 100.0)
+        ):
+            raise ValueError(f"Component score '{name}' must be between 0 and 100 (got {val!r}).")
+
+    weight_map = resolved.as_dict()
+    weighted_sum = sum(float(components[k]) * weight_map[k] for k in weight_map)
+    return round(weighted_sum, 1)
+
+
+@dataclass(frozen=True)
 class MatchResult:
     """Results from comparing extracted resume text against a job description."""
 
@@ -69,37 +172,117 @@ class MatchResult:
     jd_word_count: int
 
 
-class GeminiAnalysisResult(BaseModel):
-    """Validated structured analysis returned by Gemini."""
+class ScoreExplanations(BaseModel):
+    """Evidence-backed explanation for each weighted evaluation dimension."""
 
+    technical_skills: str = Field(
+        default="",
+        description="Evidence from resume and JD explaining technical_skills_score.",
+    )
+    experience: str = Field(
+        default="",
+        description="Evidence from resume and JD explaining experience_score and role level fit.",
+    )
+    projects: str = Field(
+        default="",
+        description="Evidence explaining projects_score and practical implementation relevance.",
+    )
+    education: str = Field(
+        default="",
+        description="Evidence explaining education_score, coursework, and certifications.",
+    )
+    keywords: str = Field(
+        default="",
+        description="Evidence explaining keywords_score and contextual responsibility overlap.",
+    )
+
+    @field_validator(
+        "technical_skills",
+        "experience",
+        "projects",
+        "education",
+        "keywords",
+        mode="before",
+    )
+    @classmethod
+    def _clean_text(cls, value: object) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("Explanation must be a string.")
+        return value.strip()
+
+
+def _clean_string_items(value: object) -> list[str]:
+    """Validate and trim a JSON array of strings."""
+    if not isinstance(value, list):
+        raise ValueError("Expected a list of strings.")
+    cleaned: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError("All list entries must be strings.")
+        stripped = item.strip()
+        if stripped:
+            cleaned.append(stripped)
+    return cleaned
+
+
+class GeminiAnalysisResult(BaseModel):
+    """Validated structured analysis returned by Gemini with transparent weighted scoring."""
+
+    match_score: float = Field(
+        description="Weighted overall match score (0-100) computed from the 5 component scores."
+    )
+    technical_skills_score: float = Field(
+        description="Technical skills match score (0-100, weight 35%)."
+    )
+    experience_score: float = Field(
+        description="Relevant experience match score (0-100, weight 25%), adapted to role seniority."
+    )
+    projects_score: float = Field(
+        description="Projects and practical implementation score (0-100, weight 20%)."
+    )
+    education_score: float = Field(
+        description="Education, coursework, and certifications match score (0-100, weight 10%)."
+    )
+    keywords_score: float = Field(
+        description="Contextual JD keywords and responsibilities coverage score (0-100, weight 10%)."
+    )
+    matched_skills: list[str] = Field(
+        description="Skills present in both the resume and JD (including verified equivalents)."
+    )
+    missing_skills: list[str] = Field(
+        description="Required or important JD skills not evidenced in the resume."
+    )
+    relevant_experience: list[str] = Field(
+        description="Relevant internships/work experience from the resume with evidence. Empty if none."
+    )
+    project_analysis: list[str] = Field(
+        description="Evaluation of relevant resume projects, tech stack, and practical capabilities."
+    )
+    strengths: list[str] = Field(
+        description="Evidence-backed strengths of the resume for this target role."
+    )
+    weaknesses: list[str] = Field(
+        description="Evidence-backed gaps or weaknesses relative to the job description."
+    )
+    recommendations: list[str] = Field(
+        description="Specific, practical actions to improve resume alignment."
+    )
+    summary: str = Field(
+        description="Concise executive assessment summarizing overall fit and scoring rationale."
+    )
+    score_explanations: ScoreExplanations = Field(
+        default_factory=ScoreExplanations,
+        description="Concise evidence explaining why each dimension score was assigned.",
+    )
     relevant_skills_found: list[str] = Field(
-        description="Skills explicitly stated in the resume that are relevant to the job."
-    )
-    required_skills_missing: list[str] = Field(
-        description="Skills requested in the job description that are not present in the resume."
-    )
-    matching_skills: list[str] = Field(
-        description="Skills present in both the resume and the job description."
-    )
-    relevant_project_experience: list[str] = Field(
-        description=(
-            "Relevant projects or work experience explicitly mentioned in the resume. "
-            "Leave empty if none are stated."
-        )
-    )
-    resume_strengths: list[str] = Field(
-        description="Key strengths of the resume for this target role."
-    )
-    resume_weaknesses: list[str] = Field(
-        description="Key gaps or weaknesses of the resume for this target role."
-    )
-    improvement_suggestions: list[str] = Field(
-        description="Specific, practical suggestions to improve how the resume presents existing experience."
+        default_factory=list,
+        description="Additional relevant technical skills explicitly found in the resume.",
     )
     interview_questions: list[str] = Field(
-        min_length=5,
-        max_length=5,
-        description="Exactly five relevant interview questions grounded in the resume and job description.",
+        default_factory=list,
+        description="Five targeted interview questions grounded in the resume and job description.",
     )
     _model_used: str = PrivateAttr(default=GEMINI_MODEL)
 
@@ -108,29 +291,133 @@ class GeminiAnalysisResult(BaseModel):
         """Return the Gemini model name that produced this analysis."""
         return self._model_used
 
+    # Backward-compatible property aliases preserved for callers & existing tests
+    @property
+    def matching_skills(self) -> list[str]:
+        return self.matched_skills
+
+    @property
+    def required_skills_missing(self) -> list[str]:
+        return self.missing_skills
+
+    @property
+    def relevant_project_experience(self) -> list[str]:
+        return self.project_analysis if self.project_analysis else self.relevant_experience
+
+    @property
+    def resume_strengths(self) -> list[str]:
+        return self.strengths
+
+    @property
+    def resume_weaknesses(self) -> list[str]:
+        return self.weaknesses
+
+    @property
+    def improvement_suggestions(self) -> list[str]:
+        return self.recommendations
+
+    @model_validator(mode="before")
+    @classmethod
+    def _track_and_normalize_aliases(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        updated = dict(data)
+        alias_pairs = (
+            ("matching_skills", "matched_skills"),
+            ("required_skills_missing", "missing_skills"),
+            ("resume_strengths", "strengths"),
+            ("resume_weaknesses", "weaknesses"),
+            ("improvement_suggestions", "recommendations"),
+            ("relevant_project_experience", "project_analysis"),
+        )
+        for legacy_key, primary_key in alias_pairs:
+            if primary_key not in updated and legacy_key in updated:
+                updated[primary_key] = updated[legacy_key]
+        return updated
+
     @field_validator(
+        "match_score",
+        "technical_skills_score",
+        "experience_score",
+        "projects_score",
+        "education_score",
+        "keywords_score",
+        mode="before",
+    )
+    @classmethod
+    def _validate_percentage(cls, value: object) -> float:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or not (0.0 <= float(value) <= 100.0)
+        ):
+            raise ValueError("Score must be a finite number between 0 and 100.")
+        return round(float(value), 1)
+
+    @field_validator(
+        "matched_skills",
+        "missing_skills",
+        "relevant_experience",
+        "project_analysis",
+        "strengths",
+        "weaknesses",
+        "recommendations",
         "relevant_skills_found",
-        "required_skills_missing",
-        "matching_skills",
-        "relevant_project_experience",
-        "resume_strengths",
-        "resume_weaknesses",
-        "improvement_suggestions",
-        "interview_questions",
         mode="before",
     )
     @classmethod
     def _clean_string_list(cls, value: object) -> list[str]:
-        if not isinstance(value, list):
-            raise ValueError("Expected a list of strings.")
-        cleaned: list[str] = []
-        for item in value:
-            if not isinstance(item, str):
-                raise ValueError("All list entries must be strings.")
-            stripped = item.strip()
-            if stripped:
-                cleaned.append(stripped)
+        return _clean_string_items(value)
+
+    @field_validator("interview_questions", mode="before")
+    @classmethod
+    def _validate_interview_questions(
+        cls, value: object, info: ValidationInfo
+    ) -> list[str]:
+        cleaned = _clean_string_items(value)
+        if len(cleaned) != 5:
+            raise ValueError("Expected exactly 5 non-empty interview questions.")
         return cleaned
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _validate_summary(cls, value: object) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Summary must be a non-empty string.")
+        return value.strip()
+
+    @model_validator(mode="after")
+    def _reconcile_weighted_score_and_skills(self) -> GeminiAnalysisResult:
+        """Compute canonical weighted match_score from components and dedupe skill conflicts."""
+        self.match_score = calculate_weighted_match_score(
+            technical_skills_score=self.technical_skills_score,
+            experience_score=self.experience_score,
+            projects_score=self.projects_score,
+            education_score=self.education_score,
+            keywords_score=self.keywords_score,
+        )
+        matched_norm = {normalize_skill(s) for s in self.matched_skills if normalize_skill(s)}
+        if matched_norm and self.missing_skills:
+            self.missing_skills = [
+                skill
+                for skill in self.missing_skills
+                if normalize_skill(skill) not in matched_norm
+            ]
+        return self
+
+
+class _GeminiResponseSchema(GeminiAnalysisResult):
+    """Strict API response schema requiring score_explanations and 5 interview questions."""
+
+    score_explanations: ScoreExplanations = Field(
+        description="Evidence from resume and JD explaining each of the 5 dimension scores."
+    )
+    interview_questions: list[str] = Field(
+        min_length=5,
+        max_length=5,
+        description="Exactly five relevant interview questions grounded in the resume and job description.",
+    )
 
 
 _STOP_WORDS: frozenset[str] = frozenset(
@@ -156,10 +443,84 @@ _STOP_WORDS: frozenset[str] = frozenset(
         "experience", "including", "job", "knowledge", "looking", "position",
         "preferred", "required", "requirements", "responsibilities", "role",
         "skills", "strong", "team", "work", "working", "year", "years",
+        # Additional boilerplate job-posting words that dilute keyword scoring
+        "benefits", "collaborate", "collaboration", "communication", "compensation",
+        "competitive", "culture", "detail-oriented", "dynamic", "employer",
+        "environment", "equal", "excellent", "fast-paced", "great", "ideal",
+        "inclusive", "mission", "motivated", "nice", "opportunity", "passion",
+        "passionate", "plus", "problem-solving", "qualifications", "seeking",
+        "self-motivated", "similar", "teamwork", "values", "verbal", "written",
     }
 )
 
 _SINGLE_CHAR_SKILLS: frozenset[str] = frozenset({"c", "r"})
+
+# Exact normalized skill alias map (keys must be lowercase whole tokens/phrases).
+_SKILL_ALIASES: dict[str, str] = {
+    "js": "javascript",
+    "ecmascript": "javascript",
+    "javascript programming": "javascript",
+    "ts": "typescript",
+    "typescript programming": "typescript",
+    "java programming": "java",
+    "core java": "java",
+    "py": "python",
+    "python3": "python",
+    "python programming": "python",
+    "c++ programming": "c++",
+    "cpp": "c++",
+    "csharp": "c#",
+    "c# programming": "c#",
+    "dotnet": ".net",
+    "asp.net": ".net",
+    "reactjs": "react",
+    "react.js": "react",
+    "nodejs": "node.js",
+    "node": "node.js",
+    "nextjs": "next.js",
+    "vuejs": "vue",
+    "vue.js": "vue",
+    "angularjs": "angular",
+    "angular.js": "angular",
+    "postgres": "postgresql",
+    "k8s": "kubernetes",
+    "cicd": "ci/cd",
+    "ci cd": "ci/cd",
+    "golang": "go",
+    "go programming": "go",
+    "mongo": "mongodb",
+    "amazon web services": "aws",
+    "google cloud": "gcp",
+    "google cloud platform": "gcp",
+    "restful": "rest api",
+    "restful api": "rest api",
+    "restful apis": "rest api",
+    "rest apis": "rest api",
+    "springboot": "spring boot",
+    "tailwind": "tailwind css",
+    "tailwindcss": "tailwind css",
+    "ml": "machine learning",
+    "dl": "deep learning",
+}
+
+# Ordered longest-first boundary patterns for normalizing multi-word skill phrases in prose.
+_MULTIWORD_SKILL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bamazon\s+web\s+services\b"), "aws"),
+    (re.compile(r"\bgoogle\s+cloud(?:\s+platform)?\b"), "gcp"),
+    (re.compile(r"\bjava\s+programming\b"), "java"),
+    (re.compile(r"\bjavascript\s+programming\b"), "javascript"),
+    (re.compile(r"\btypescript\s+programming\b"), "typescript"),
+    (re.compile(r"\bpython\s+programming\b"), "python"),
+    (re.compile(r"\bgo\s+programming\b"), "go"),
+    (re.compile(r"\bcore\s+java\b"), "java"),
+    (re.compile(r"\breact\s*\.?\s*js\b"), "react"),
+    (re.compile(r"\bnode\s*\.?\s*js\b"), "node.js"),
+    (re.compile(r"\bnext\s*\.?\s*js\b"), "next.js"),
+    (re.compile(r"\bvue\s*\.?\s*js\b"), "vue"),
+    (re.compile(r"\bangular\s*\.?\s*js\b"), "angular"),
+    (re.compile(r"\btailwind\s+css\b"), "tailwind"),
+    (re.compile(r"\bci[\s/]+cd\b"), "ci/cd"),
+)
 
 _TOKEN_PATTERN = re.compile(
     r"(?:(?<![a-zA-Z0-9])\.[a-zA-Z]|[a-zA-Z0-9])[a-zA-Z0-9+#./-]*"
@@ -168,17 +529,52 @@ _EDGE_PUNCTUATION_PATTERN = re.compile(r"^[,/\-]+|[.,/\-]+$")
 _HAS_LETTER_PATTERN = re.compile(r"[a-z]")
 
 
+def normalize_skill(skill: str) -> str:
+    """Normalize a skill label safely without substring collisions (e.g. Java != JavaScript)."""
+    cleaned = re.sub(r"\s+", " ", skill.strip().lower())
+    cleaned = _EDGE_PUNCTUATION_PATTERN.sub("", cleaned)
+    if not cleaned:
+        return ""
+    if cleaned in _SKILL_ALIASES:
+        return _SKILL_ALIASES[cleaned]
+    # Handle generic "<tech> programming" cleanly when base token is valid
+    if cleaned.endswith(" programming"):
+        base = cleaned[: -len(" programming")].strip()
+        if base:
+            return _SKILL_ALIASES.get(base, base)
+    return cleaned
+
+
+def skills_equivalent(skill_a: str, skill_b: str) -> bool:
+    """Return True when two skill names refer to the same canonical technology."""
+    norm_a = normalize_skill(skill_a)
+    norm_b = normalize_skill(skill_b)
+    return bool(norm_a and norm_a == norm_b)
+
+
+def _normalize_text_for_keywords(text: str) -> str:
+    """Replace known multi-word skill phrases in prose before tokenization."""
+    normalized = text.lower()
+    for pattern, canonical in _MULTIWORD_SKILL_PATTERNS:
+        normalized = pattern.sub(canonical, normalized)
+    return normalized
+
+
 def _extract_keywords(text: str) -> list[str]:
-    """Extract deduplicated meaningful keywords while preserving order."""
+    """Extract deduplicated normalized keywords while preserving order."""
     seen: set[str] = set()
     keywords: list[str] = []
 
-    for match in _TOKEN_PATTERN.findall(text.lower()):
-        token = _EDGE_PUNCTUATION_PATTERN.sub("", match)
-        if not token or not _HAS_LETTER_PATTERN.search(token):
+    prepared = _normalize_text_for_keywords(text)
+    for match in _TOKEN_PATTERN.findall(prepared):
+        raw_token = _EDGE_PUNCTUATION_PATTERN.sub("", match)
+        if not raw_token or not _HAS_LETTER_PATTERN.search(raw_token):
             continue
-        if len(token) == 1 and token not in _SINGLE_CHAR_SKILLS:
+        if len(raw_token) == 1 and raw_token not in _SINGLE_CHAR_SKILLS:
             continue
+        if raw_token in _STOP_WORDS:
+            continue
+        token = _SKILL_ALIASES.get(raw_token, raw_token)
         if token in _STOP_WORDS:
             continue
         if token not in seen:
@@ -238,10 +634,23 @@ def analyze_resume_against_job(
 
 
 _GEMINI_SYSTEM_INSTRUCTION = (
-    "Factual technical recruiter. Compare resume vs job description strictly using "
-    "explicit resume facts—never invent skills, qualifications, experience, or achievements. "
-    "Return concise JSON matching the schema: at most 6 brief items per list "
-    "(empty relevant_project_experience if none; exactly 5 brief interview_questions)."
+    "You are a factual technical recruiter evaluating a complete resume against a complete job description.\n"
+    "Strict rules:\n"
+    "1. Read EVERY section of the resume and job description thoroughly. Never invent qualifications, dates, or skills.\n"
+    "2. Score each dimension independently from 0 to 100 using ONLY observed resume evidence:\n"
+    "   - technical_skills_score (35% weight): Coverage of required technical skills. Treat known equivalents as matches "
+    "(Java == Java Programming, JS == JavaScript, React == React.js, Node == Node.js, Postgres == PostgreSQL, K8s == Kubernetes). "
+    "Never conflate distinct technologies (Java != JavaScript). Credit clearly transferable skills fairly without inflating.\n"
+    "   - experience_score (25% weight): Relevance of internships/jobs and responsibilities to the JD. Do not reward unrelated domains equally. "
+    "Role adaptation: if the JD is entry-level, fresher, graduate, or internship and does not require years of industry experience, "
+    "evaluate academic projects/internships/readiness fairly without penalizing lack of senior experience.\n"
+    "   - projects_score (20% weight): Relevant projects, tech stack depth, and practical proof of required capabilities.\n"
+    "   - education_score (10% weight): Degree, relevant coursework, and certifications relative to JD requirements.\n"
+    "   - keywords_score (10% weight): Contextual presence of role responsibilities and domain terms; ignore isolated keyword stuffing.\n"
+    "3. Set match_score to exact weighted sum: 0.35*technical_skills + 0.25*experience + 0.20*projects + 0.10*education + 0.10*keywords. "
+    "Avoid defaulting to 33% or any middle number—use low (0-30) for mismatches, moderate (40-69) for partial gaps, high (70-95+) for strong fit.\n"
+    "4. Provide concrete resume & JD evidence in score_explanations, matched_skills, missing_skills, relevant_experience, "
+    "project_analysis, strengths, weaknesses, recommendations, summary, and 5 grounded interview_questions."
 )
 
 
@@ -516,7 +925,7 @@ def analyze_resume_with_gemini(
         temperature=0.2,
         max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS,
         response_mime_type="application/json",
-        response_schema=GeminiAnalysisResult,
+        response_schema=_GeminiResponseSchema,
         http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
     )
     prompt = _build_gemini_prompt(cleaned_resume, cleaned_jd)

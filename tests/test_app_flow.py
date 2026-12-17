@@ -592,3 +592,164 @@ def test_app_deduplicates_repeated_requests_and_retries_after_failures(
         app.main()
     mock_repeat.assert_not_called()
     assert shared_state[app._ANALYSIS_STATE_KEY]["ai_analysis"] == analysis
+
+
+def test_app_evaluates_distinct_jds_and_resumes_independently(
+    make_pdf_bytes, sample_analysis_payload
+) -> None:
+    """Test 5 & 6: Same resume vs 2 JDs, and 2 resumes vs same JD produce distinct evaluations."""
+    shared_state: dict = {}
+    pdf_a = make_pdf_bytes(["Alice\nPython FastAPI PostgreSQL AWS Backend Developer"])
+    pdf_b = make_pdf_bytes(["Bob\nReact TypeScript Tailwind CSS Frontend Engineer"])
+
+    upload_a = SimpleNamespace(name="alice.pdf", size=len(pdf_a), getvalue=lambda: pdf_a)
+    upload_b = SimpleNamespace(name="bob.pdf", size=len(pdf_b), getvalue=lambda: pdf_b)
+
+    high_payload = dict(sample_analysis_payload)
+    low_payload = {
+        **sample_analysis_payload,
+        "technical_skills_score": 15,
+        "experience_score": 20,
+        "projects_score": 20,
+        "education_score": 70,
+        "keywords_score": 15,
+        "matched_skills": [],
+        "missing_skills": ["Python", "FastAPI", "PostgreSQL", "AWS"],
+        "summary": "Frontend React skill set does not align with Python Backend JD.",
+    }
+    res_high = job_matcher.GeminiAnalysisResult.model_validate(high_payload)
+    res_low = job_matcher.GeminiAnalysisResult.model_validate(low_payload)
+
+    jd_backend = "Backend Python FastAPI PostgreSQL AWS Engineer"
+    jd_frontend = "Frontend React TypeScript Tailwind CSS Engineer"
+
+    # 1. Alice vs Backend JD -> high score
+    st_1 = _build_mock_streamlit(
+        uploaded_file=upload_a,
+        job_description=jd_backend,
+        analyze_clicked=True,
+        session_state=shared_state,
+    )
+    with patch.object(app, "st", st_1), \
+         patch.object(app, "analyze_resume_with_gemini", return_value=res_high) as mock_1:
+        app.main()
+    assert mock_1.call_count == 1
+    score_alice_backend = shared_state[app._ANALYSIS_STATE_KEY]["ai_analysis"].match_score
+
+    # 2. Same resume (Alice) vs completely different Frontend JD -> re-calls Gemini & differs
+    st_2 = _build_mock_streamlit(
+        uploaded_file=upload_a,
+        job_description=jd_frontend,
+        analyze_clicked=True,
+        session_state=shared_state,
+    )
+    with patch.object(app, "st", st_2), \
+         patch.object(app, "analyze_resume_with_gemini", return_value=res_low) as mock_2:
+        app.main()
+    assert mock_2.call_count == 1
+    score_alice_frontend = shared_state[app._ANALYSIS_STATE_KEY]["ai_analysis"].match_score
+    assert score_alice_backend != score_alice_frontend
+
+    # 3. Different resume (Bob) vs Backend JD -> re-calls Gemini & differs from Alice
+    st_3 = _build_mock_streamlit(
+        uploaded_file=upload_b,
+        job_description=jd_backend,
+        analyze_clicked=True,
+        session_state=shared_state,
+    )
+    with patch.object(app, "st", st_3), \
+         patch.object(app, "analyze_resume_with_gemini", return_value=res_low) as mock_3:
+        app.main()
+    assert mock_3.call_count == 1
+    assert shared_state[app._ANALYSIS_STATE_KEY]["ai_analysis"].match_score < score_alice_backend
+
+
+def test_app_invalid_gemini_json_shows_error_without_fake_score(make_pdf_bytes) -> None:
+    """Test 7: Invalid Gemini JSON response must surface error cleanly without a fake AI score."""
+    pdf_bytes = make_pdf_bytes(["Jane Doe\nPython FastAPI SQL Engineer"])
+    uploaded_file = SimpleNamespace(
+        name="resume.pdf",
+        size=len(pdf_bytes),
+        getvalue=lambda: pdf_bytes,
+    )
+    st_mock = _build_mock_streamlit(
+        uploaded_file=uploaded_file,
+        job_description="Looking for Python FastAPI Docker engineer.",
+    )
+
+    with patch.object(app, "st", st_mock), \
+         patch.object(
+             app,
+             "analyze_resume_with_gemini",
+             side_effect=job_matcher.GeminiValidationError("Gemini returned a response that is not valid JSON."),
+         ):
+        app.main()
+
+    st_mock.error.assert_called_once_with(
+        "AI Response Validation Error: Gemini returned a response that is not valid JSON."
+    )
+    combined = "\n".join(str(c.args[0]) for c in st_mock.markdown.call_args_list if c.args)
+    assert "AI Score Unavailable" in combined
+    assert "33%" not in combined
+    assert "33.0%" not in combined
+
+
+def test_app_renders_transparent_dimension_breakdown_and_evidence(
+    make_pdf_bytes, sample_analysis_payload
+) -> None:
+    """Dashboard must display overall score, 5 dimension scores with weights, evidence, and sections."""
+    pdf_bytes = make_pdf_bytes(["Jane Doe\nPython FastAPI SQL Engineer"])
+    uploaded_file = SimpleNamespace(
+        name="resume.pdf",
+        size=len(pdf_bytes),
+        getvalue=lambda: pdf_bytes,
+    )
+    analysis = job_matcher.GeminiAnalysisResult.model_validate(sample_analysis_payload)
+    st_mock = _build_mock_streamlit(
+        uploaded_file=uploaded_file,
+        job_description="Looking for Python FastAPI Docker engineer.",
+    )
+
+    with patch.object(app, "st", st_mock), \
+         patch.object(app, "analyze_resume_with_gemini", return_value=analysis):
+        app.main()
+
+    combined = "\n".join(str(c.args[0]) for c in st_mock.markdown.call_args_list if c.args)
+    for expected in (
+        "Overall Resume Match",
+        "84.8%",
+        "Technical Skills Match",
+        "35% weight",
+        "Experience Match",
+        "25% weight",
+        "Projects Match",
+        "20% weight",
+        "Education Match",
+        "10% weight",
+        "Keywords &amp; Responsibilities",
+        "Relevant Experience",
+        "Project Analysis",
+        "Resume Strengths",
+        "Areas for Improvement",
+        "Actionable Recommendations",
+    ):
+        assert expected in combined, f"Missing expected dashboard text: {expected}"
+
+
+def test_app_handles_poorly_formatted_or_corrupted_pdf() -> None:
+    """Test 8: Corrupted/unreadable PDF shows meaningful validation error without calling Gemini."""
+    bad_upload = SimpleNamespace(
+        name="broken.pdf",
+        size=24,
+        getvalue=lambda: b"not-a-valid-pdf-stream",
+    )
+    st_mock = _build_mock_streamlit(
+        uploaded_file=bad_upload,
+        job_description="Python Developer",
+    )
+    with patch.object(app, "st", st_mock), \
+         patch.object(app, "analyze_resume_with_gemini") as mock_ai:
+        app.main()
+    mock_ai.assert_not_called()
+    st_mock.error.assert_called_once()
+    assert "PDF Extraction Error" in st_mock.error.call_args.args[0]

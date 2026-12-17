@@ -55,17 +55,34 @@ def make_pdf_bytes():
 def sample_analysis_payload() -> dict[str, Any]:
     """Return a valid structured payload matching GeminiAnalysisResult."""
     return {
-        "relevant_skills_found": ["Python", "SQL", "FastAPI"],
-        "required_skills_missing": ["Docker", "Kubernetes"],
-        "matching_skills": ["Python", "FastAPI"],
-        "relevant_project_experience": [
-            "Built an invoice processing API with FastAPI and PostgreSQL."
+        "match_score": 84.8,
+        "technical_skills_score": 85,
+        "experience_score": 80,
+        "projects_score": 90,
+        "education_score": 90,
+        "keywords_score": 80,
+        "matched_skills": ["Python", "FastAPI", "SQL"],
+        "missing_skills": ["Docker", "Kubernetes"],
+        "relevant_experience": [
+            "Backend Developer role implementing Python FastAPI endpoints and SQL queries."
         ],
-        "resume_strengths": ["Clear backend Python and FastAPI experience."],
-        "resume_weaknesses": ["No containerization experience listed."],
-        "improvement_suggestions": [
+        "project_analysis": [
+            "Built an invoice processing API with FastAPI and PostgreSQL demonstrating REST API design."
+        ],
+        "strengths": ["Clear backend Python and FastAPI experience."],
+        "weaknesses": ["No containerization experience listed."],
+        "recommendations": [
             "Highlight measurable latency or throughput gains on the FastAPI project."
         ],
+        "summary": "Strong Python/FastAPI backend alignment with minor containerization gaps.",
+        "score_explanations": {
+            "technical_skills": "Resume demonstrates Python, FastAPI, and SQL required by JD; missing Docker/Kubernetes.",
+            "experience": "Relevant backend API development responsibilities match role scope.",
+            "projects": "Invoice processing FastAPI + PostgreSQL project proves practical implementation.",
+            "education": "Computer Science background meets educational requirements.",
+            "keywords": "Key backend responsibilities and database terms appear in context.",
+        },
+        "relevant_skills_found": ["Python", "SQL", "FastAPI"],
         "interview_questions": [
             "How did you structure validation and error handling in your FastAPI API?",
             "What PostgreSQL indexing or query optimizations did you use?",
